@@ -5,7 +5,7 @@
 
 - 🔭 I’m currently working on myself :)
 
-- 📫 How to reach me **guptakanav67@gmail.com**
+- 📫 How to reach me **kanav@nus.edu.sg**
 </p>
 <br>
 <summary><h2>⚙️ Technologies I Use</h2></summary>
