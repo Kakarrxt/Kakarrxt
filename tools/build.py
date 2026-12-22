@@ -1,369 +1,726 @@
-"""Draw the profile from a single snapshot of the GitHub contribution calendar."""
+"""Build the profile SVGs (light + dark) from one palette; fonts are subset and embedded per file."""
 
-import datetime as dt
+import base64
+import datetime
+import io
 import json
 import math
 import os
 import random
+import re
 import subprocess
 import urllib.request
-from collections import defaultdict
-from functools import cache
 from pathlib import Path
 from xml.sax.saxutils import escape
 
-from fontTools.pens.svgPathPen import SVGPathPen
+from fontTools import subset
 from fontTools.ttLib import TTFont
+from fontTools.varLib import instancer
 
-TOOLS = Path(__file__).resolve().parent
-OUT = TOOLS.parent / "assets"
-MINCHO = "ZenOldMincho-SemiBold"
-MARU = "ZenMaruGothic-Bold"
-LIGHT = dict(paper="#F6F2E8", ink="#163E31", leaf="#8FAE69", pond="#739C99",
-             gold="#C6A15B", red="#BD6048", light="#FFFEF4", pine="#295343")
-DARK = dict(paper="#101D18", ink="#E8EDDD", leaf="#B1CC8B", pond="#8DBAB1",
-            gold="#DEC181", red="#DA8065", light="#FFFADE", pine="#477460")
-SGT = dt.timezone(dt.timedelta(hours=8))
+ROOT = Path(__file__).resolve().parent.parent
+SRC = ROOT / "tools" / "fonts" / "src"
+CACHE = ROOT / "tools" / "fonts" / "build"
+ICONS = ROOT / "tools" / "icons"
+OUT = ROOT / "assets"
+
+JP_CHARS = "幸運七転び八起き"
+
+FONTS = {
+    "disp": ("ZenOldMincho-SemiBold.ttf", {}),
+    "body": ("ZenMaruGothic-Regular.ttf", {}),
+    "bodym": ("ZenMaruGothic-Medium.ttf", {}),
+    "bodyb": ("ZenMaruGothic-Bold.ttf", {}),
+    "jp": ("ZenOldMincho-SemiBold.ttf", {}),
+}
+TRACKED = {"bodyb": 0.14}
+
+LIGHT = dict(
+    bg="#F5F1E1", paper="#FFFDF7", ink="#0F3A28", ink2="#3E6B4F", muted="#7A9183", line="#0F3A28",
+    clover="#9FBE72", clover_d="#6E8F45", clover_t="#E6EED5",
+    pine="#9CC3A4", pine_d="#5E8F6C", pine_t="#E0ECE2",
+    butter="#DFC079", butter_d="#B08A35", butter_t="#F5EBCD",
+    sky="#93BAD0", sky_d="#5B8AA5", sky_t="#E0ECF3",
+    lilac="#B295C4", lilac_d="#7E5E96", lilac_t="#ECE3F1",
+    koi="#FBF7EA", grain=0.06, dark=False,
+)
+DARK = dict(
+    bg="#101D16", paper="#182920", ink="#EEF3E6", ink2="#C6DFCB", muted="#A6BBAC", line="#EEF3E6",
+    clover="#B2CE86", clover_d="#A9C97E", clover_t="#243A23",
+    pine="#B4D6BA", pine_d="#98C4A2", pine_t="#20372B",
+    butter="#EAD592", butter_d="#E2C66E", butter_t="#3A331E",
+    sky="#AECFE1", sky_d="#92BFD6", sky_t="#1D3341",
+    lilac="#C6ABD6", lilac_d="#BFA2D3", lilac_t="#31293D",
+    koi="#EFE8D4", grain=0.04, dark=True,
+)
+
+_fonts = {}
 
 
-@cache
-def font(name):
-    return TTFont(TOOLS / "fonts" / "src" / f"{name}.ttf")
+def font(key):
+    if key not in _fonts:
+        CACHE.mkdir(parents=True, exist_ok=True)
+        fname, axes = FONTS[key]
+        cached = CACHE / f"{key}.ttf"
+        if not cached.exists():
+            f = TTFont(SRC / fname)
+            if key == "jp":
+                opts = subset.Options()
+                opts.layout_features = ["*"]
+                s = subset.Subsetter(opts)
+                s.populate(text=JP_CHARS)
+                s.subset(f)
+            if "fvar" in f:
+                f = instancer.instantiateVariableFont(f, axes)
+            f.save(cached)
+        _fonts[key] = TTFont(cached)
+    return _fonts[key]
 
 
-@cache
-def glyph(face, char):
-    f = font(face)
-    name = f.getBestCmap()[ord(char)]
-    glyphs = f.getGlyphSet()
-    pen = SVGPathPen(glyphs)
-    glyphs[name].draw(pen)
-    return pen.getCommands(), glyphs[name].width, f["head"].unitsPerEm
+def text_width(s, key, size, track=None):
+    f = font(key)
+    cmap, hmtx = f.getBestCmap(), f["hmtx"]
+    upm = f["head"].unitsPerEm
+    total = sum(hmtx[cmap[ord(ch)]][0] if ord(ch) in cmap else upm * 0.5 for ch in s)
+    track = TRACKED.get(key, 0) if track is None else track
+    return total * size / upm + track * size * len(s)
 
 
-class Art:
-    def __init__(self, width, height, title):
-        self.w, self.h, self.title = width, height, title
-        self.defs = {}
-        self.parts = []
+def font_face(key, chars):
+    font(key)
+    f = TTFont(CACHE / f"{key}.ttf")
+    opts = subset.Options()
+    opts.flavor = "woff"
+    opts.layout_features = ["kern", "liga", "calt"]
+    opts.name_IDs = []
+    opts.notdef_outline = True
+    s = subset.Subsetter(opts)
+    s.populate(text="".join(sorted(chars)) + " ")
+    s.subset(f)
+    buf = io.BytesIO()
+    f.flavor = "woff"
+    f.save(buf)
+    b64 = base64.b64encode(buf.getvalue()).decode()
+    return f"@font-face{{font-family:k-{key};src:url(data:font/woff;base64,{b64}) format('woff');}}"
 
-    def add(self, *items):
-        self.parts.extend(items)
 
-    def label(self, x, y, text, size, ink, face=MARU, spacing=0, center=False):
-        scale = size / font(face)["head"].unitsPerEm
-        row, offset = [], 0
-        for char in text:
-            d, advance, _ = glyph(face, char)
-            if d:
-                row.append(f'<path transform="translate({offset:.1f})" d="{d}"/>')
-            offset += advance + spacing / scale
-        if center:
-            x -= (offset * scale - spacing) / 2
-        self.add(f'<g fill="{ink}" transform="translate({x:.2f} {y}) scale({scale} -{scale})">',
-                 *row, "</g>")
+class Svg:
+    def __init__(self, w, h, title):
+        self.w, self.h, self.title = w, h, title
+        self.used = {}
+        self.css = []
+        self.defs = []
+        self.body = []
 
-    def grid(self, lines, x, y, dx, dy, color):
-        layers = defaultdict(list)
-        for i, row in enumerate(lines):
-            for j, ch in enumerate(row):
-                if ch == " ":
-                    continue
-                ident = f"g{ord(ch)}"
-                if ident not in self.defs:
-                    d, width, em = glyph(MARU, ch)
-                    sx, sy = min(dx / width, dy * 1.28 / em), dy * 1.28 / em
-                    self.defs[ident] = (
-                        f'<path id="{ident}" transform="scale({sx:.6f} -{sy:.6f}) '
-                        f'translate({-width/2} {-em*.36})" d="{d}"/>')
-                layers[color(ch)].append(
-                    f'<use href="#{ident}" x="{x+j*dx:.1f}" y="{y+i*dy:.1f}"/>')
-        for fill, elements in layers.items():
-            self.add(f'<g fill="{fill}">', *elements, "</g>")
+    def t(self, s, key):
+        self.used.setdefault(key, set()).update(s)
+        return escape(s)
+
+    def text(self, x, y, s, key, size, fill, anchor="start", extra="", track=None):
+        track = TRACKED.get(key, 0) if track is None else track
+        ls = f' letter-spacing="{track}em"' if track else ""
+        return (f'<text x="{x:.1f}" y="{y:.1f}" font-family="k-{key}" font-size="{size}" '
+                f'fill="{fill}" text-anchor="{anchor}"{ls} {extra}>{self.t(s, key)}</text>')
+
+    def add(self, *parts):
+        self.body.extend(parts)
 
     def render(self):
-        return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{self.w}" height="{self.h}" '
-                f'viewBox="0 0 {self.w} {self.h}" role="img"><title>{escape(self.title)}</title>\n'
-                f'<defs>{"".join(self.defs.values())}</defs>\n' + "\n".join(self.parts) + "\n</svg>\n")
+        faces = "".join(font_face(k, v) for k, v in self.used.items())
+        css = faces + "".join(self.css) + (
+            "@media (prefers-reduced-motion: reduce){*{animation:none!important}}")
+        return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {self.w} {self.h}" '
+                f'width="{self.w}" height="{self.h}" role="img" aria-label="{escape(self.title)}">'
+                f"<title>{escape(self.title)}</title><style>{css}</style>"
+                f"<defs>{''.join(self.defs)}</defs>{''.join(self.body)}</svg>")
 
 
-def paper(s, p):
-    s.defs["sheet"] = (
-        f'<clipPath id="sheet"><rect width="{s.w}" height="{s.h}" rx="16"/></clipPath>'
-        '<filter id="grain" x="0" y="0" width="100%" height="100%">'
-        '<feTurbulence type="fractalNoise" baseFrequency=".58" numOctaves="3" seed="5"/>'
-        '<feColorMatrix type="saturate" values="0"/></filter>')
-    s.add(f'<g clip-path="url(#sheet)"><rect width="100%" height="100%" fill="{p["paper"]}"/>')
+def grain(svg, p, fid="grain"):
+    svg.defs.append(
+        f'<filter id="{fid}" x="0" y="0" width="100%" height="100%">'
+        '<feTurbulence type="fractalNoise" baseFrequency="0.85" numOctaves="2" seed="7"/>'
+        '<feColorMatrix values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1.2 -0.25"/></filter>')
+    return (f'<rect width="{svg.w}" height="{svg.h}" filter="url(#{fid})" opacity="{p["grain"]}" '
+            f'style="mix-blend-mode:{"screen" if p["dark"] else "multiply"}" pointer-events="none"/>')
 
 
-def finish(s, p):
-    s.add('<rect width="100%" height="100%" filter="url(#grain)" opacity=".105"/></g>',
-          f'<rect x=".75" y=".75" width="{s.w-1.5}" height="{s.h-1.5}" rx="15" '
-          f'fill="none" stroke="{p["ink"]}" stroke-opacity=".16"/>')
-    return s.render()
+def sparkle(r):
+    k = r * 0.12
+    return (f"M0,{-r} C{k},{-k} {k},{-k} {r},0 C{k},{k} {k},{k} 0,{r} "
+            f"C{-k},{k} {-k},{k} {-r},0 C{-k},{-k} {-k},{-k} 0,{-r} Z")
+
+
+def heart_leaf(s):
+    return (f"M0,0 C{-s*.18},{-s*.32} {-s*.78},{-s*.42} {-s*.58},{-s*.86} "
+            f"C{-s*.42},{-s*1.12} {-s*.06},{-s*1.06} 0,{-s*.78} "
+            f"C{s*.06},{-s*1.06} {s*.42},{-s*1.12} {s*.58},{-s*.86} "
+            f"C{s*.78},{-s*.42} {s*.18},{-s*.32} 0,0 Z")
 
 
 def clover(s, p):
-    s.add('<g transform="translate(590 102) rotate(20)">',
-          f'<path d="M0 0Q8 26 -10 42" fill="none" stroke="{p["pine"]}" stroke-width="2"/>')
-    for deg in (0, 90, 180, 270):
-        s.add(f'<g transform="rotate({deg})"><path fill="{p["leaf"]}" stroke="{p["pine"]}" '
-              'stroke-width=".9" d="M0 0C-5-5-23-16-13-25Q-6-31 0-23Q9-31 14-24C21-14 7-8 0 0Z"/>',
-              f'<path d="M0 0V-20M0-9L7-16M0-13L-6-19" stroke="{p["pine"]}" opacity=".65"/></g>')
-    s.add("</g>")
+    leaves = "".join(
+        f'<g transform="rotate({a})"><path d="{heart_leaf(s)}" fill="{p["clover"]}" '
+        f'stroke="{p["clover_d"]}" stroke-width="1"/>'
+        f'<path d="M0,{-s*.12} L0,{-s*.64}" stroke="{p["clover_d"]}" stroke-width=".8" '
+        f'stroke-linecap="round" opacity=".6"/></g>'
+        for a in (45, 135, 225, 315))
+    stem = (f'<path d="M0,0 C{s*.15},{s*.7} {s*.45},{s*1.1} {s*.9},{s*1.45}" fill="none" '
+            f'stroke="{p["clover_d"]}" stroke-width="1.6" stroke-linecap="round"/>')
+    return stem + leaves + f'<circle r="{s*.08}" fill="{p["clover_d"]}"/>'
 
 
-def stamp(s, p, date):
-    ink = LIGHT["ink"]
-    cuts = "".join(f'<circle cx="{x}" cy="{y}" r="3.7"/>' for x, y in
-                   [(x, y) for x in (0, 128) for y in range(4, 150, 10)] +
-                   [(x, y) for x in range(4, 129, 10) for y in (0, 152)])
-    s.defs["edge"] = ('<mask id="edge"><rect width="128" height="152" fill="white"/>'
-                      f'<g fill="black">{cuts}</g></mask>')
-    s.add('<g transform="translate(1046 34) scale(.9) rotate(6 64 76)">',
-          '<path fill="#FFFDF2" mask="url(#edge)" d="M0 0H128V152H0z"/>',
-          '<path fill="#DAE5C9" d="M11 11H117V116H11z"/>',
-          '<circle cx="84" cy="43" r="22" fill="#D79263"/>',
-          '<path d="M11 95L54 81L80 56L90 56L117 83V115H11Z" fill="#739C99"/>',
-          '<path d="M59 77L80 56H90L108 74L91 67L88 72L82 65L73 75L75 68Z" fill="#FFFDF2"/>',
-          '<path d="M11 93Q36 102 62 88T117 90V116H11Z" fill="#8FAE69"/>',
-          '<path d="M11 101Q40 89 77 102T117 101V116H11Z" fill="#396351"/>',
-          f'<path stroke="{ink}" opacity=".6" fill="none" d="M11 11H117V116H11z"/>')
-    s.label(18, 32, "80", 16, ink)
-    s.label(22, 59, "幸", 23, ink, MINCHO)
-    s.label(22, 83, "運", 23, ink, MINCHO)
-    s.label(64, 136, "GOOD LUCK", 11, ink, spacing=2, center=True)
-    s.add(f'<g transform="translate(33 2)" stroke="{ink}" stroke-linejoin="round" stroke-width="1.5" fill="#fffdf2">',
-          '<path d="M-10 0L-10 -7Q-13 -9 -11 -24L-5 -19Q0 -21 5 -19L11 -24Q14 -11 10 -7L10 0Z"/>',
-          '<path d="M-5-13v3M5-13v3M-2-8q2 2 4 0M10-1Q23-1 19-15" fill="none"/></g></g>')
-    ink = p["ink"] if p is LIGHT else p["pond"]
-    s.add(f'<g transform="translate(1034 139) scale(.9) rotate(-14)" opacity=".78" fill="none" stroke="{ink}" stroke-width="1.3">',
-          '<circle r="43"/><circle r="38"/><path d="M-38-10H38M-38 10H38"/>',
-          *[f'<path d="M-39 {y}q-11-6-22 0t-22 0"/>' for y in (-15,-5,5,15)], "</g>",
-          f'<g transform="translate(1034 139) scale(.9) rotate(-14)" opacity=".87">')
-    s.label(0, -16, "S G P", 11, ink, center=True)
-    s.label(0, 4, date.strftime("%d.%m.%y"), 12, ink, center=True)
-    s.label(0, 26, "POST", 10, ink, spacing=2, center=True)
-    s.add("</g>")
+def perforated(svg, mid, w, h, r=5.5, gap=15):
+    holes = []
+    n = int(w // gap)
+    for i in range(n + 1):
+        x = (w - n * gap) / 2 + i * gap
+        holes += [f'<circle cx="{x:.1f}" cy="0" r="{r}"/>', f'<circle cx="{x:.1f}" cy="{h}" r="{r}"/>']
+    n = int(h // gap)
+    for i in range(n + 1):
+        y = (h - n * gap) / 2 + i * gap
+        holes += [f'<circle cx="0" cy="{y:.1f}" r="{r}"/>', f'<circle cx="{w}" cy="{y:.1f}" r="{r}"/>']
+    svg.defs.append(f'<mask id="{mid}" maskUnits="userSpaceOnUse" x="-10" y="-10" '
+                    f'width="{w+20}" height="{h+20}"><rect width="{w}" height="{h}" fill="#fff"/>'
+                    f'<g fill="#000">{"".join(holes)}</g></mask>')
 
 
-def koi(s, p):
-    def shade(c):
-        if c in "%#$8OX":
-            return p["red"]
-        if c in "MW&@x=+*":
-            return p["ink"]
-        return p["pine"] if p is LIGHT else p["pond"]
+# ---------------------------------------------------------------- header
 
-    s.add('<g transform="translate(0 25) scale(.98 .93) translate(18 0)">',
-          f'<path fill="{p["pond"]}" fill-opacity=".26" stroke="{p["pine"]}" stroke-width="1.4" d="'
-          'M713 164C695 156 651 151 645 100C680 119 711 94 754 131 '
-          'M812 195C827 193 857 223 856 254Q857 270 830 300C830 268 795 280 783 218 '
-          'M835 85C897 8 932 77 974 79Q940 93 946 144 '
-          'M914 219Q887 233 870 200Q896 206 914 203 '
-          'M1032 255C1092 228 1070 202 1162 175C1139 195 1162 232 1103 257'
-          'C1152 263 1138 309 1190 315C1100 319 1088 286 1052 269"/>',
-          f'<path fill="{p["light"]}" fill-opacity="{.86 if p is LIGHT else .14}" '
-          f'stroke="{p["ink"]}" stroke-width="1.6" d="M710 304C688 302 696 260 698 240'
-          'C704 143 766 66 853 75C963 84 963 267 1057 241L1060 263C977 307 924 208 882 183'
-          'C819 143 805 268 733 299Q720 306 710 304"/>',
-          f'<path fill="{p["red"]}" opacity=".30" d="M736 285C686 288 703 231 726 224'
-          'C750 215 741 208 769 214C801 222 769 257 758 258Q747 285 736 285 '
-          'M711 160C747 167 775 159 773 129C767 100 807 117 810 97C817 59 890 75 855 121'
-          'C855 163 813 111 825 178C822 198 784 196 790 163C772 144 783 209 743 196Q695 202 711 160 '
-          'M880 81Q884 114 909 128Q932 129 939 136C952 173 944 203 927 170'
-          'C915 151 894 192 872 165C851 137 900 128 875 113Z '
-          'M920 193Q940 211 966 206C992 192 1004 240 974 252Q963 249 920 193 '
-          'M1010 242Q1034 249 1029 270Q1004 278 991 254Z"/>')
-    s.add(f'<g fill="none" stroke="{p["ink"]}" opacity=".5" stroke-width="1.2">',
-          '<path d="M725 148Q681 137 657 113 M727 138Q681 126 667 115 '
-          'M792 222Q834 230 833 284 M798 218Q851 234 838 278 '
-          'M879 79Q906 63 953 79 M891 85Q909 75 933 79 '
-          'M1059 251Q1118 247 1151 188 M1064 256Q1119 254 1146 209 '
-          'M1066 259Q1125 271 1162 309 M1063 263Q1101 292 1139 306"/></g>')
-    # The vector eyes and barbels replace the ASCII face at postcard scale.
-    lines = (TOOLS / "koi.txt").read_text().replace("(@)", "   ").replace("_   ", "    ")
-    lines = lines.replace("\\__.", "    ").replace("\\__,'", "     ")
-    s.grid(lines.splitlines(), 642, 53.5, 5.15, 7.25, shade)
-    for x, y in [(700, 262), (741, 287)]:
-        s.add(f'<circle cx="{x}" cy="{y}" r="6.5" fill="#163E31" stroke="#DEC181" stroke-width="2"/>',
-              f'<circle cx="{x-1}" cy="{y-2}" r="2" fill="#FFFEF4"/>')
-    s.add(f'<g fill="none" stroke="{p["ink"]}" stroke-width="1.6" stroke-linecap="round">',
-          '<path d="M697 286Q675 297 674 283M719 302Q726 330 745 316M706 299Q709 293 716 301"/></g></g>')
-    s.add('<style>@media (prefers-reduced-motion:no-preference){'
-          '.ring{animation:ripple 8s ease-out infinite;transform-origin:704px 313px}'
-          '@keyframes ripple{0%{opacity:0;transform:scale(.45)}16%{opacity:.9}'
-          '80%,100%{opacity:0;transform:scale(1.45)}}}</style>',
-          f'<ellipse class="ring" cx="704" cy="313" rx="76" ry="11" stroke="{p["pond"]}" '
-          'stroke-linecap="round" fill="none" stroke-width="2" stroke-dasharray="1 7"/>')
+PHRASES = ["machine learning engineer", "computational pathology", "GPU pipelines", "data platforms"]
 
 
-def sparkle(x, y, r, color):
-    return (f'<path transform="translate({x} {y}) scale({r/10})" fill="{color}" '
-            'd="M0-10Q1-1 10 0Q1 1 0 10Q-1 1-10 0Q-1-1 0-10Z"/>')
+def koi(p):
+    body = ("M56,0 C53,-12 31,-17 6,-15.5 C-14,-14 -31,-8 -42,-2.5 L-42,2.5 "
+            "C-31,8 -14,14 6,15.5 C31,17 53,12 56,0 Z")
+    tail = "M-40,0 C-52,-6 -60,-15 -68,-21 C-63,-8 -63,8 -68,21 C-60,15 -52,6 -40,0 Z"
+    ink = "#0F3A28"
+    return (
+        f'<g class="tail"><path d="{tail}" fill="{p["butter"]}" opacity=".7" stroke="{ink}" '
+        f'stroke-opacity=".3" stroke-width=".8"/></g>'
+        f'<ellipse cx="22" cy="-16" rx="11" ry="4.5" transform="rotate(-28 22 -16)" fill="{p["butter"]}" opacity=".65"/>'
+        f'<ellipse cx="22" cy="16" rx="11" ry="4.5" transform="rotate(28 22 16)" fill="{p["butter"]}" opacity=".65"/>'
+        f'<clipPath id="koibody"><path d="{body}"/></clipPath>'
+        f'<path d="{body}" fill="{p["koi"]}" stroke="{ink}" stroke-opacity=".35" stroke-width=".9"/>'
+        f'<g clip-path="url(#koibody)"><ellipse cx="34" cy="-8" rx="16" ry="10" fill="{p["butter"]}"/>'
+        f'<ellipse cx="2" cy="6" rx="14" ry="9" fill="{p["butter_d"]}" opacity=".8"/>'
+        f'<ellipse cx="-26" cy="-3" rx="9" ry="6" fill="{p["butter"]}"/></g>'
+        f'<circle cx="46" cy="-5" r="1.9" fill="{ink}"/>'
+        f'<path d="M55,3 C58,6 60,9 63,10" fill="none" stroke="{ink}" stroke-opacity=".4" stroke-width=".8"/>'
+    )
 
 
-def shore(s, p):
-    rng = random.Random(55)
-    s.add(f'<circle cx="395" cy="334" r="42" fill="{p["gold"] if p is LIGHT else p["light"]}"/>')
-    for y in range(326, 376, 7) if p is LIGHT else ():
-        s.add(f'<path d="M333 {y}h120" stroke="{p["paper"]}" stroke-width="{(y-320)/14:.1f}"/>')
-    for start, end, height, color, alpha in [
-            (0, 619, 60, p["pond"], .43), (0, 482, 59, p["leaf"], .63),
-            (0, 316, 54, p["pine"], .94), (908, 1200, 34, p["pond"], .52),
-            (1053, 1200, 23, p["pine"], .97)]:
-        points = []
-        for x in range(start, end + 1, 3):
-            t = (x-start)/(end-start)
-            amp = 1-t if start == 0 else t
-            h = height * amp * (1.06 + .2*math.cos(x/42) + .13*math.sin(x/22+end) +
-                                .043*math.cos(x/6) + rng.uniform(-.05,.05))
-            points.append(f"{x},{365-h:.1f}")
-        s.add(f'<polygon points="{start},365 {" ".join(points)} {end},365" fill="{color}" opacity="{alpha}"/>')
-    for x in range(4, 190, 6):
-        h = rng.randint(32, 86) * (1 - x/244)
-        s.add(f'<path transform="translate({x} 365) scale({h/50:.2f})" fill="{p["pine"]}" '
-              'd="M0-50L-6-32L-3-34L-10-21L-5-24L-13-8L-5-13L-12 0H12L5-13L13-8L5-24L10-21L3-34L6-32Z"/>')
-    s.add(f'<rect y="365" width="1200" height="90" fill="{p["pond"]}" opacity=".19"/>')
-    for i in range(210):
-        x = rng.randrange(1200)
-        y = rng.randrange(366, s.h)
-        w = rng.randrange(6, 106)
-        color = p["gold"] if abs(x+w/2-395) < 52 else rng.choice([p["pond"],p["paper"],p["pine"]])
-        s.add(f'<path d="M{x} {y}h{w}" stroke="{color}" opacity="{rng.uniform(.18,.63):.2f}" stroke-width="{rng.choice([1,1,2])}"/>')
-    s.add(f'<path d="M462 291q9 -1 12 6q4-9 13-9 M495 279q6-1 9 4q3-6 9-6 M510 293q5 0 8 4q2-5 8-5" '
-          f'fill="none" stroke="{p["ink"]}" stroke-width="1.7"/>')
+def cat(ink):
+    return (
+        f'<g fill="none" stroke="{ink}" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">'
+        '<path d="M-7,-15 C-12,-6 -13,3 -10,7 L10,7 C13,3 12,-6 7,-15" fill="#FFFDF7"/>'
+        '<path d="M-8,-21 L-9,-31 L-3,-26.5 Q0,-27.5 3,-26.5 L9,-31 L8,-21 '
+        'Q8,-13 0,-13 Q-8,-13 -8,-21 Z" fill="#FFFDF7"/>'
+        '<g class="cattail"><path d="M10,5 C18,6 22,-2 18,-9"/></g>'
+        '<path d="M-3.5,-20.5 l0,1.2 M3.5,-20.5 l0,1.2" stroke-width="1.8"/>'
+        '<path d="M-1.2,-17 Q0,-16 1.2,-17"/></g>'
+    )
 
 
-def postcard(p, date):
-    s = Art(1200, 428, "Kanav Gupta · Singapore")
-    paper(s, p)
-    shore(s, p)
-    s.add(f'<path d="M61 72h47" stroke="{p["red"]}" stroke-width="2.5"/>')
-    s.label(122, 78, "シンガポール", 19, p["ink"], MINCHO, 1)
-    s.label(263, 78, "SINGAPORE", 17, p["ink"], spacing=4)
-    s.label(52, 191, "Kanav Gupta", 94, p["ink"], MINCHO)
-    s.label(60, 249, "computational pathology", 31, p["ink"], spacing=1)
-    clover(s, p)
-    for x, y, r in [(545,63,9),(654,218,8),(939,47,6),(920,315,11),(875,330,5),(492,231,5)]:
-        s.add(sparkle(x,y,r,p["gold"]))
-    koi(s, p)
-    stamp(s, p, date)
-    return finish(s, p)
+def header(p):
+    W, H = 1200, 340
+    svg = Svg(W, H, "Kanav Gupta - machine learning engineer, computational pathology")
+    ink, bg = p["ink"], p["bg"]
+
+    svg.defs.append(f'<pattern id="dots" width="18" height="18" patternUnits="userSpaceOnUse">'
+                    f'<circle cx="2" cy="2" r="1" fill="{p["pine_d"]}" opacity=".35"/></pattern>'
+                    f'<linearGradient id="dotfade" x1="0" x2="1"><stop offset="0" stop-color="#fff" stop-opacity="0"/>'
+                    f'<stop offset=".4" stop-color="#fff" stop-opacity="1"/></linearGradient>'
+                    f'<mask id="dotmask"><rect x="760" width="440" height="{H}" fill="url(#dotfade)"/></mask>')
+    svg.add(f'<rect x="760" width="440" height="{H}" fill="url(#dots)" mask="url(#dotmask)"/>')
+
+    svg.add(f'<line x1="82" y1="92" x2="112" y2="92" stroke="{p["butter_d"]}" stroke-width="1"/>')
+    svg.add(svg.text(124, 98, "COMPUTATIONAL PATHOLOGY · SINGAPORE", "bodyb", 15, p["muted"]))
+    nsize = 100
+    svg.add(svg.text(74, 196, "Kanav Gupta", "disp", nsize, ink))
+    nw = text_width("Kanav Gupta", "disp", nsize)
+    cx = 76 + nw + 46
+    svg.css.append(".sway{transform-box:fill-box;transform-origin:50% 50%;animation:sway 6s ease-in-out infinite}"
+                   "@keyframes sway{0%,100%{transform:rotate(-6deg)}50%{transform:rotate(6deg)}}")
+    svg.add(f'<g transform="translate({cx:.1f},124)"><g class="sway">{clover(22, p)}</g></g>')
+
+    # typing line: one group per phrase in its own time slot; a ground-coloured cover slides right
+    T, slot = 18.0, 100 / len(PHRASES)
+    ty, tsize, tx = 256, 30, 80
+    svg.add(f'<line x1="{tx}" y1="{ty-10}" x2="{tx+22}" y2="{ty-10}" stroke="{p["butter_d"]}" stroke-width="1.2"/>')
+    px = tx + 36
+    svg.css.append(f".ph{{opacity:0;animation:{T}s linear infinite}}.ph0{{opacity:1}}"
+                   f".cv{{animation:{T}s linear infinite}}"
+                   ".cur{animation:blink 1s steps(1,end) infinite}"
+                   "@keyframes blink{50%{opacity:0}}")
+    for i, ph in enumerate(PHRASES):
+        w = text_width(ph, "body", tsize)
+        n = len(ph)
+        s, e = i * slot, (i + 1) * slot
+        typed, hold_end, erased = s + slot * .34, s + slot * .82, s + slot * .95
+        svg.css.append(
+            f".ph{i}{{animation-name:ph{i}}}"
+            f"@keyframes ph{i}{{0%{{opacity:0}}{max(s-0.01,0):.2f}%{{opacity:0}}{s:.2f}%{{opacity:1}}"
+            f"{e-0.01:.2f}%{{opacity:1}}{e:.2f}%{{opacity:0}}100%{{opacity:0}}}}"
+            f".cv{i}{{animation-name:cv{i};transform:translateX({w+6:.1f}px)}}"
+            f"@keyframes cv{i}{{0%{{transform:translateX(0)}}"
+            f"{s:.2f}%{{transform:translateX(0);animation-timing-function:steps({n},end)}}"
+            f"{typed:.2f}%{{transform:translateX({w+6:.1f}px)}}"
+            f"{hold_end:.2f}%{{transform:translateX({w+6:.1f}px);animation-timing-function:steps({max(n//3,4)},end)}}"
+            f"{erased:.2f}%{{transform:translateX(0)}}100%{{transform:translateX(0)}}}}")
+        svg.add(f'<g class="ph ph{i}">'
+                + svg.text(px, ty, ph, "body", tsize, p["ink2"])
+                + f'<g transform="translate({px:.1f},0)"><g class="cv cv{i}">'
+                f'<rect x="0" y="{ty-36}" width="{w+40:.1f}" height="52" fill="{bg}"/>'
+                f'<rect class="cur" x="1" y="{ty-27}" width="1.4" height="33" fill="{p["clover_d"]}"/>'
+                f"</g></g></g>")
+
+    def wave(y, amp, wl, phase):
+        pts = [f"M0,{H}"]
+        for x in range(0, 2 * W + 1, 20):
+            pts.append(f"L{x},{y + amp * math.sin(2 * math.pi * x / wl + phase):.1f}")
+        pts.append(f"L{2*W},{H} Z")
+        return "".join(pts)
+
+    svg.css.append(".drift{animation:drift 18s linear infinite}.drift2{animation:drift 26s linear infinite reverse}"
+                   f"@keyframes drift{{from{{transform:translateX(0)}}to{{transform:translateX(-{W/2}px)}}}}")
+    svg.defs.append(f'<clipPath id="card"><rect width="{W}" height="{H}"/></clipPath>')
+    svg.add(f'<g clip-path="url(#card)">'
+            f'<g class="drift2"><path d="{wave(320, 4, 300, 1.2)}" fill="{"#2B4433" if p["dark"] else p["pine"]}" opacity="{1 if p["dark"] else .18}"/></g>'
+            f'<g class="drift"><path d="{wave(327, 3, 200, 0)}" fill="{"#3B5E4C" if p["dark"] else p["sky"]}" opacity="{1 if p["dark"] else .24}"/></g></g>')
+
+    svg.css.append(
+        ".swim{animation:swim 30s linear infinite}"
+        f"@keyframes swim{{from{{transform:translateX(-140px)}}to{{transform:translateX({W+140}px)}}}}"
+        ".bob{animation:bob 3.4s ease-in-out infinite alternate}"
+        "@keyframes bob{from{transform:translateY(-4px) rotate(-2deg)}to{transform:translateY(4px) rotate(2deg)}}"
+        ".tail{transform-origin:-40px 0;animation:wag .95s ease-in-out infinite alternate}"
+        "@keyframes wag{from{transform:rotate(-13deg)}to{transform:rotate(13deg)}}"
+        ".rip{transform-box:fill-box;transform-origin:50% 50%;animation:rip 5.5s ease-out infinite}"
+        "@keyframes rip{0%{transform:scale(.3);opacity:.6}100%{transform:scale(1.6);opacity:0}}")
+    svg.add(f'<g clip-path="url(#card)"><g class="swim"><g transform="translate(0,302)"><g class="bob">'
+            f'<g transform="scale(.76)">{koi(p)}</g></g></g></g></g>')
+    for cxr, cyr, d in ((470, 320, 0), (1010, 323, 2.6)):
+        svg.add(f'<ellipse class="rip" style="animation-delay:{d}s" cx="{cxr}" cy="{cyr}" rx="24" ry="5" '
+                f'fill="none" stroke="{p["sky_d"]}" stroke-width="1"/>')
+
+    # the stamp is a paper object: light palette in both modes
+    L = LIGHT
+    sw, sh = 176, 212
+    perforated(svg, "stampmask", sw, sh)
+    svg.defs.append(f'<clipPath id="stampin"><rect x="15" y="15" width="{sw-30}" height="{sh-56}"/></clipPath>')
+    hills = (f'<path d="M15,150 C50,118 78,112 110,128 C132,138 150,126 163,118 L163,173 L15,173 Z" fill="{L["pine"]}"/>'
+             f'<path d="M15,162 C46,142 80,140 104,152 C126,162 146,152 163,146 L163,173 L15,173 Z" fill="{L["clover"]}"/>')
+    stamp = (
+        f'<rect width="{sw}" height="{sh}" fill="#FFFDF7" mask="url(#stampmask)"/>'
+        f'<rect x="15" y="15" width="{sw-30}" height="{sh-56}" fill="{L["clover_t"]}"/>'
+        f'<g clip-path="url(#stampin)"><circle cx="118" cy="64" r="28" fill="{L["butter"]}"/>{hills}</g>'
+        f'<rect x="15" y="15" width="{sw-30}" height="{sh-56}" fill="none" stroke="{L["ink"]}" stroke-opacity=".45" stroke-width=".9"/>'
+        + svg.text(27, 41, "80", "bodyb", 15, L["ink"], track=0.04)
+        + svg.text(46, 92, "幸", "jp", 38, L["ink"], anchor="middle")
+        + svg.text(46, 134, "運", "jp", 38, L["ink"], anchor="middle")
+        + svg.text(sw / 2, sh - 18, "GOOD LUCK", "bodyb", 12, L["ink"], anchor="middle")
+    )
+    svg.defs.append('<path id="pmring" d="M0,-41 A41,41 0 1,1 -0.1,-41"/>')
+    postmark = (
+        f'<g fill="none" stroke="{ink}" stroke-width="1.3" opacity=".42">'
+        f'<circle r="50"/><circle r="33"/>'
+        + "".join(f'<path d="M-160,{y} q20,-9 40,0 t40,0 t40,0 t40,0" />' for y in (-18, -6, 6, 18))
+        + "</g>"
+        f'<text font-family="k-bodyb" font-size="10.5" fill="{ink}" opacity=".5" textLength="250" lengthAdjust="spacing">'
+        f'<textPath href="#pmring">{svg.t("SINGAPORE · 2026 · SINGAPORE · 2026 ·", "bodyb")}</textPath></text>'
+        + svg.text(0, 5, "DEC", "bodyb", 12, ink, anchor="middle", extra='opacity=".5"')
+    )
+    tape = (f'<g transform="translate(150,6) rotate(36)"><path d="M-48,-13 L48,-13 l-5,6.5 l5,6.5 l-5,6.5 l5,6.5 '
+            f'L-48,13 l5,-6.5 l-5,-6.5 l5,-6.5 Z" fill="{p["lilac"]}" opacity=".55"/></g>')
+    svg.css.append(".cattail{transform-origin:10px 5px;animation:twitch 4s ease-in-out infinite}"
+                   "@keyframes twitch{0%,80%,100%{transform:rotate(0)}88%{transform:rotate(-16deg)}94%{transform:rotate(8deg)}}")
+    svg.add(f'<g transform="translate(958,64) rotate(-5)">'
+            f'<rect x="3" y="5" width="{sw}" height="{sh}" fill="{ink}" opacity=".08" mask="url(#stampmask)"/>'
+            f'{stamp}<g transform="translate(36,-1) scale(1.1)">{cat(L["ink"])}</g>{tape}</g>')
+    svg.add(f'<g transform="translate(944,258) rotate(-12)">{postmark}</g>')
+
+    svg.css.append(".tw{transform-box:fill-box;transform-origin:50% 50%;animation:tw 4s ease-in-out infinite}"
+                   "@keyframes tw{0%,100%{transform:scale(.5) rotate(0);opacity:.3}50%{transform:scale(1) rotate(45deg);opacity:1}}")
+    for i, (x, y, r) in enumerate(((640, 74, 11), (830, 124, 8), (900, 300, 6), (1160, 54, 9), (720, 220, 5))):
+        svg.add(f'<g transform="translate({x},{y})"><path class="tw" style="animation-delay:{i*0.8:.1f}s" '
+                f'd="{sparkle(r)}" fill="{p["butter"]}"/></g>')
+
+    return svg
 
 
-def plane(p):
-    s = Art(64, 58, "Paper plane")
-    s.add(f'<path d="M2 23L61 4L41 52L27 36L17 47L18 30Z" stroke="{p["ink"]}" '
-          f'stroke-linejoin="round" stroke-width="2" fill="{p["leaf"]}"/>',
-          f'<path d="M18 30L61 4L25 34L17 47Z" fill="{p["ink"]}"/>',
-          f'<path d="M26 34L58 8L41 50Z" fill="{p["gold"]}"/>')
-    return s.render()
+# ---------------------------------------------------------------- section heading
+
+MID = "#7F9A88"
 
 
-def reeds(s, p, totals):
-    peak = max(totals) or 1
-    colors = {"!": p["gold"], "|": p["ink"], ",": p["pond"]}
-    blade = p["pine"] if p is LIGHT else p["leaf"]
-    for i, value in enumerate(totals):
-        height = math.ceil(7 * math.sqrt(value / peak))
-        stalk = ["  |  "] * height
-        if height:
-            stalk[0] = "  !  " if height >= 4 else "  '  "
-        for j in range(1, height):
-            stalk[j] = (" \\|  " if (i+j) % 2 else "  |/ ") if j % 3 else "  |  "
-        stalk.append(r" \|/ " if height else "  ,  ")
-        s.grid(stalk, 34 + i * 22, 177 - height * 9, 5.4, 9,
-               lambda c: colors.get(c, blade))
+def heading(p, idx, word, note):
+    W, H = 1200, 84
+    svg = Svg(W, H, f"{idx} {word}")
+    iw = text_width(idx, "bodyb", 18, track=0.06)
+    ww = text_width(word, "disp", 42)
+    tag_w = 26 + iw + 14 + ww + 28
+    svg.add(f'<rect x="1" y="12" width="{tag_w:.1f}" height="62" rx="12" fill="{p["paper"]}" '
+            f'stroke="{p["ink"]}" stroke-opacity=".14" stroke-width="1"/>')
+    svg.add(svg.text(26, 52, idx, "bodyb", 18, p["butter_d"], track=0.06))
+    svg.add(svg.text(26 + iw + 14, 57, word, "disp", 42, p["ink"]))
+    nw = text_width(note, "bodyb", 16)
+    svg.add(f'<line x1="{tag_w + 24:.1f}" y1="43" x2="{W - nw - 26:.1f}" y2="43" stroke="{MID}" '
+            f'stroke-opacity=".55" stroke-width="1"/>')
+    svg.add(svg.text(W - 4, 49, note, "bodyb", 16, MID, anchor="end"))
+    return svg
 
 
-def pond(p, totals):
-    s = Art(1200, 226, "Weekly contributions · 七転び八起き")
-    paper(s, p)
-    s.label(600, 59, "七転び八起き", 49, p["ink"], MINCHO, 6, center=True)
-    s.label(600, 101, "fall seven times, rise eight", 30, p["ink"], spacing=1, center=True)
-    s.add(f'<circle cx="171" cy="86" r="33" fill="{p["gold"] if p is LIGHT else p["light"]}"/>',
-          f'<path fill="{p["pond"]}" opacity=".21" d="M0 85Q94 75 186 120T423 179H0Z'
-          'M1200 71Q1071 85 985 135T744 179H1200Z"/>',
-          f'<path fill="{p["leaf"]}" opacity=".32" d="M0 105Q102 112 184 145T366 179H0Z'
-          'M1200 108Q1110 115 1000 160L908 179H1200Z"/>',
-          f'<path fill="{p["pond"]}" opacity=".32" d="M0 180H1200V226H0Z"/>')
-    for x, y, r in [(78,46,7),(234,59,5),(271,71,9),(878,83,6),(1012,55,10),(1063,44,4)]:
-        s.add(sparkle(x, y, r, p["gold"]))
-    rng = random.Random(42)
-    for _ in range(82):
-        x, y, w = rng.randrange(1200), rng.randrange(183,226), rng.randrange(10,67)
-        s.add(f'<path d="M{x} {y}h{w}" stroke="{p["pond"]}" opacity=".7" stroke-width="1.35"/>')
-    reeds(s, p, totals)
-    s.add('<g transform="translate(341 205)">',
-          f'<ellipse rx="50" ry="6" fill="{p["pine"]}"/>',
-          '<path d="M-24-3Q-26-15-18-23C-27-40-5-40-4-28H4C6-41 27-38 18-23Q26-15 24-3Z" '
-          'fill="#B1CC8B" stroke="#163E31" stroke-width="2"/>',
-          '<path d="M-12-30v3M12-30v3M-8-17q8 6 16 0M-14-3l2-7M14-3l-2-7" '
-          'stroke="#163E31" stroke-width="2.6" stroke-linecap="round" fill="none"/></g>')
-    return finish(s, p)
+# ---------------------------------------------------------------- now cards
+
+def wrap(s, key, size, width):
+    lines, cur = [], ""
+    for w in s.split():
+        t = f"{cur} {w}".strip()
+        if cur and text_width(t, key, size) > width:
+            lines.append(cur)
+            cur = w
+        else:
+            cur = t
+    return lines + [cur]
 
 
-QUERY = """query {
-  user(login:"Kakarrxt") {
-    contributionsCollection {
-      contributionCalendar { weeks { contributionDays { date contributionCount } } }
-    }
-  }
-}"""
+CARD_W, CARD_H = 400, 368
 
 
-def fetch_calendar():
+def card_frame(svg, p, hue, no, tag, title, desc):
+    W, H = svg.w, svg.h
+    perforated(svg, "cardmask", W, H, r=6, gap=17)
+    svg.add(f'<rect x="3" y="5" width="{W}" height="{H}" fill="{p["ink"]}" opacity=".08" mask="url(#cardmask)"/>'
+            f'<rect width="{W}" height="{H}" fill="{p["paper"]}" mask="url(#cardmask)"/>'
+            f'<rect x="18" y="18" width="{W-36}" height="{H-36}" fill="{p[hue+"_t"]}"/>'
+            f'<rect x="18" y="18" width="{W-36}" height="{H-36}" fill="none" stroke="{p[hue+"_d"] if p["dark"] else p["ink"]}" stroke-opacity="{.55 if p["dark"] else .3}" stroke-width="1"/>')
+    svg.add(svg.text(34, 48, no, "bodyb", 15, p[hue + "_d"], track=0.1))
+    svg.add(svg.text(W - 34, 48, tag, "bodyb", 15, p["muted"], anchor="end"))
+    svg.add(svg.text(34, 228, title, "disp", 34, p["ink"]))
+    for i, line in enumerate(wrap(desc, "body", 21, W - 66)):
+        svg.add(svg.text(34, 263 + i * 29, line, "body", 21, p["ink2"]))
+
+
+def card_cells(p):
+    desc = "One fast multi-GPU engine for nucleus segmentation tools, built for gigapixel slides."
+    svg = Svg(CARD_W, CARD_H, "Cell engine: " + desc)
+    card_frame(svg, p, "clover", "NO. 01", "WSI", "Cell engine", desc)
+    rnd = random.Random(11)
+    cls = [p["clover_d"], p["butter_d"], p["sky_d"], p["lilac_d"]]
+    svg.css.append(".seg{animation:march 3s linear infinite}@keyframes march{to{stroke-dashoffset:-24}}")
+    spots = [(92, 98), (140, 78), (190, 104), (246, 82), (300, 104), (118, 148), (170, 152),
+             (226, 140), (282, 156), (70, 150), (338, 146)]
+    nuc = p["lilac_d"] if not p["dark"] else "#8D6FA6"
+    for i, (x, y) in enumerate(spots):
+        rx, ry, a = rnd.uniform(13, 18), rnd.uniform(9, 12), rnd.uniform(0, 180)
+        svg.add(f'<g transform="translate({x},{y}) rotate({a:.0f})">'
+                f'<ellipse rx="{rx:.1f}" ry="{ry:.1f}" fill="{nuc}" opacity=".78"/>'
+                f'<ellipse rx="{rx*.32:.1f}" ry="{ry*.3:.1f}" cx="{rx*.2:.1f}" fill="{p["ink"]}" opacity=".25"/>'
+                f'<ellipse class="seg" rx="{rx+5:.1f}" ry="{ry+5:.1f}" fill="none" stroke="{cls[i % 4]}" '
+                f'stroke-width="2" stroke-dasharray="7 5"/></g>')
+    return svg
+
+
+def card_species(p):
+    desc = "Testing whether human pathology foundation models also work on other species."
+    svg = Svg(CARD_W, CARD_H, "Across species: " + desc)
+    card_frame(svg, p, "sky", "NO. 02", "EMBEDDINGS", "Across species", desc)
+    rnd = random.Random(5)
+    for (cx, cy, col, n) in ((150, 110, p["sky_d"], 34), (238, 116, p["butter_d"], 30)):
+        svg.add(f'<ellipse cx="{cx}" cy="{cy}" rx="66" ry="42" fill="none" stroke="{col}" '
+                f'stroke-width="1.5" stroke-dasharray="3 6" stroke-linecap="round"/>')
+        for _ in range(n):
+            a, r = rnd.uniform(0, 2 * math.pi), abs(rnd.gauss(0, .45))
+            x, y = cx + 58 * r * math.cos(a), cy + 36 * r * math.sin(a)
+            svg.add(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{rnd.uniform(2.6, 4.4):.1f}" fill="{col}" opacity=".85"/>')
+    svg.add(svg.text(92, 177, "human", "bodym", 16, p["sky_d"]))
+    svg.add(svg.text(300, 177, "other", "bodym", 16, p["butter_d"], anchor="end"))
+    return svg
+
+
+def card_lake(p):
+    desc = "A curated store for slides, embeddings and cell tables: PostgreSQL and LanceDB on S3."
+    svg = Svg(CARD_W, CARD_H, "Data lake: " + desc)
+    card_frame(svg, p, "lilac", "NO. 03", "PLATFORM", "Data lake", desc)
+    tones = [("#C9A27A", "bronze"), ("#B9BEC4", "silver"), (p["butter"], "gold")]
+    if p["dark"]:
+        tones = [("#A98563", "bronze"), ("#9EA4AA", "silver"), (p["butter_d"], "gold")]
+    for i, (col, lab) in enumerate(tones):
+        y = 150 - i * 34
+        top = f"M200,{y-22} L282,{y} L200,{y+22} L118,{y} Z"
+        side = f"M118,{y} L200,{y+22} L282,{y} L282,{y+12} L200,{y+34} L118,{y+12} Z"
+        svg.add(f'<path d="{side}" fill="{col}" opacity=".55" stroke="{p["ink"]}" stroke-opacity=".35"/>'
+                f'<path d="{top}" fill="{col}" stroke="{p["ink"]}" stroke-opacity=".45" stroke-width="1.2"/>'
+                + svg.text(296, y + 6, lab, "bodym", 16, p["ink2"]))
+    svg.add(f'<path d="M86,160 L86,74 M80,82 L86,72 L92,82" fill="none" stroke="{p["lilac_d"]}" '
+            f'stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>')
+    return svg
+
+
+# ---------------------------------------------------------------- PaperBrief
+
+def paperbrief(p):
+    W, H = 1200, 290
+    svg = Svg(W, H, "PaperBrief - daily AI briefs of new research papers")
+    perforated(svg, "pbmask", W, H, r=6, gap=18)
+    svg.add(f'<rect x="3" y="5" width="{W}" height="{H}" fill="{p["ink"]}" opacity=".07" mask="url(#pbmask)"/>'
+            f'<rect width="{W}" height="{H}" fill="{p["paper"]}" mask="url(#pbmask)"/>'
+            f'<rect x="20" y="20" width="{W-40}" height="{H-40}" fill="none" stroke="{p["butter_d"]}" stroke-opacity="{.7 if p["dark"] else .6}" stroke-width="1"/>'
+            f'<rect x="34" y="34" width="300" height="{H-68}" fill="{p["butter_t"]}"/>')
+    for i, (dx, dy, a) in enumerate(((0, 8, -9), (14, 2, -2), (28, -4, 6))):
+        lines = "".join(f'<rect x="18" y="{36+k*16}" width="{[88,70,92,58,80][k]}" height="3" rx="1.5" '
+                        f'fill="{p["ink"]}" opacity=".22"/>' for k in range(5)) if i == 2 else ""
+        head = f'<rect x="18" y="18" width="66" height="6" rx="3" fill="{p["butter_d"]}" opacity=".8"/>' if i == 2 else ""
+        svg.add(f'<g transform="translate({102+dx},{56+dy}) rotate({a} 64 80)">'
+                f'<rect width="124" height="156" rx="4" fill="{p["paper"]}" stroke="{p["ink"]}" stroke-opacity=".35" stroke-width="1"/>'
+                f'{head}{lines}</g>')
+    svg.css.append(".fly{animation:fly 7s ease-in-out infinite}"
+                   "@keyframes fly{0%,100%{transform:translate(0,0) rotate(0)}50%{transform:translate(10px,-8px) rotate(4deg)}}")
+    svg.add(f'<g transform="translate(266,62)"><g class="fly"><path d="M0,14 L40,0 L22,34 L17,22 Z" fill="{p["paper"]}" '
+            f'stroke="{p["ink"]}" stroke-opacity=".5" stroke-width="1" stroke-linejoin="round"/>'
+            f'<path d="M17,22 L40,0" stroke="{p["ink"]}" stroke-opacity=".5" stroke-width=".9"/></g></g>')
+    x0 = 382
+    svg.add(svg.text(x0, 82, "OPEN SOURCE · ON PYPI", "bodyb", 15, p["butter_d"]))
+    svg.add(svg.text(x0 - 3, 148, "PaperBrief", "disp", 70, p["ink"]))
+    svg.add(svg.text(x0, 192, "Daily AI briefs of new research papers, for any field.", "body", 26, p["ink2"]))
+    cmd = "pip install paperbrief"
+    cw = text_width(cmd, "bodym", 17) + 44
+    svg.add(f'<rect x="{x0}" y="214" width="{cw:.1f}" height="38" rx="19" fill="none" stroke="{p["ink"]}" stroke-opacity=".55" stroke-width="1"/>')
+    svg.add(svg.text(x0 + 22, 239, cmd, "bodym", 17, p["ink"]))
+    svg.add(svg.text(x0 + cw + 22, 239, "arXiv · bioRxiv · PubMed · journals", "body", 17, p["muted"]))
+    return svg
+
+
+# ---------------------------------------------------------------- stack panel
+
+STACK = [
+    ("clover", "ML", [("python", "Python"), ("pytorch", "PyTorch"), ("nvidia", "CUDA"), (None, "timm"),
+                      ("huggingface", "Hugging Face"), ("scikitlearn", "scikit-learn"), ("ray", "Ray"),
+                      ("weightsandbiases", "W&B")]),
+    ("butter", "IMAGING", [(None, "OpenSlide"), (None, "cuCIM"), (None, "TIAToolbox"), ("opencv", "OpenCV"),
+                           (None, "scikit-image"), (None, "Shapely"), (None, "DICOM")]),
+    ("sky", "DATA", [("postgresql", "PostgreSQL"), (None, "LanceDB"), ("duckdb", "DuckDB"),
+                     ("apachearrow", "Arrow"), ("apacheparquet", "Parquet"), (None, "Zarr"), (None, "HDF5"),
+                     ("pandas", "pandas")]),
+    ("pine", "INFRA", [("docker", "Docker"), ("linux", "Linux"), (None, "SeaweedFS · S3"),
+                       ("prometheus", "Prometheus"), ("grafana", "Grafana"),
+                       ("githubactions", "GitHub Actions"), ("tmux", "tmux")]),
+    ("lilac", "BUILD · AI", [("fastapi", "FastAPI"), ("typescript", "TypeScript"), ("nextdotjs", "Next.js"),
+                             ("jupyter", "Jupyter"), ("pytest", "pytest"), ("pypi", "PyPI"), ("claude", "Claude Code"),
+                             (None, "Codex")]),
+]
+
+
+def icon_path(slug):
+    raw = (ICONS / f"{slug}.svg").read_text()
+    return raw.split(' d="', 1)[1].split('"', 1)[0]
+
+
+def stack(p):
+    W, pad = 1200, 30
+    label_w, x_max, chip_h, gap, fs, tr = pad + 124, W - pad, 42, 8, 17, 0
+    rows, y = [], 28
+    for hue, label, items in STACK:
+        x, line_y = label_w, y
+        chips = []
+        for slug, name in items:
+            slug = slug if slug and (ICONS / f"{slug}.svg").exists() else None
+            cw = text_width(name, "bodym", fs, track=tr) + (54 if slug else 40)
+            if x + cw > x_max:
+                x, line_y = label_w, line_y + chip_h + 9
+            chips.append((x, line_y, cw, slug, name))
+            x += cw + gap
+        rows.append((hue, label, y, chips))
+        y = line_y + chip_h + 18
+    H = y + 10
+    svg = Svg(W, H, "Tech stack: " + ", ".join(n for _, _, it in STACK for _, n in it))
+    for i, (hue, label, ry, chips) in enumerate(rows):
+        svg.add(svg.text(pad + 4, ry + 27, label, "bodyb", 15, p[hue + "_d"]))
+        for x, cy, cw, slug, name in chips:
+            svg.add(f'<rect x="{x+.5:.1f}" y="{cy+.5}" width="{cw-1:.1f}" height="{chip_h-1}" rx="{chip_h/2-.5}" '
+                    f'fill="{p["paper"]}" stroke="{p[hue+"_d"]}" stroke-opacity=".6" stroke-width="1"/>')
+            if slug:
+                svg.add(f'<g transform="translate({x+17:.1f},{cy+12}) scale(0.75)" fill="{p["ink"]}" opacity=".85">'
+                        f'<path d="{icon_path(slug)}"/></g>')
+                tx = x + 40
+            else:
+                svg.add(f'<g transform="translate({x+19:.1f},{cy+chip_h/2})"><path d="{sparkle(5)}" fill="{p[hue+"_d"]}"/></g>')
+                tx = x + 30
+            svg.add(svg.text(tx, cy + 27, name, "bodym", fs, p["ink"], track=tr))
+    return svg
+
+
+# ---------------------------------------------------------------- footer
+
+def frog(p):
+    ink = p["ink"]
+    return (f'<g fill="{p["clover_t"]}" stroke="{ink}" stroke-width="1.3" '
+            f'stroke-linecap="round" stroke-linejoin="round">'
+            '<path d="M-24,4 C-26,-12 -12,-20 0,-20 C12,-20 26,-12 24,4 Z"/>'
+            '<circle cx="-11" cy="-20" r="7"/><circle cx="11" cy="-20" r="7"/>'
+            f'<circle cx="-11" cy="-20" r="2" fill="{ink}"/><circle cx="11" cy="-20" r="2" fill="{ink}"/>'
+            '<path d="M-10,-7 Q0,-1 10,-7" fill="none"/>'
+            '<path d="M-24,4 C-30,2 -34,6 -30,8 M24,4 C30,2 34,6 30,8" fill="none"/></g>')
+
+
+def footer(p):
+    W, H = 1200, 290
+    svg = Svg(W, H, "七転び八起き - fall seven times, rise eight")
+    svg.add(svg.text(W / 2, 92, "七転び八起き", "jp", 46, p["ink"], anchor="middle", track=0.14))
+    svg.add(svg.text(W / 2, 138, "fall seven times, rise eight", "body", 24, p["ink2"], anchor="middle"))
+
+    def wave(y, amp, wl, phase):
+        pts = [f"M0,{H}"]
+        for x in range(0, 2 * W + 1, 16):
+            pts.append(f"L{x},{y + amp * math.sin(2 * math.pi * x / wl + phase):.1f}")
+        pts.append(f"L{2*W},{H} Z")
+        return "".join(pts)
+
+    svg.css.append(".w1{animation:fd 21s linear infinite}.w2{animation:fd 15s linear infinite reverse}"
+                   ".w3{animation:fd 10s linear infinite}"
+                   f"@keyframes fd{{from{{transform:translateX(0)}}to{{transform:translateX(-{W/2}px)}}}}"
+                   ".hop{animation:hop 4.5s ease-in-out infinite}"
+                   "@keyframes hop{0%,100%{transform:translateY(0)}50%{transform:translateY(-5px)}}")
+    if p["dark"]:
+        (c1, o1), (c2, o2), (c3, o3) = ("#2B4433", 1), ("#3F6440", 1), ("#6A9650", 1)
+    else:
+        (c1, o1), (c2, o2), (c3, o3) = (p["pine"], .4), (p["clover"], .5), (p["clover_d"], .5)
+    svg.defs.append(f'<clipPath id="fclip"><rect y="-40" width="{W}" height="{H+40}" rx="30"/></clipPath>')
+    svg.add(f'<g clip-path="url(#fclip)">'
+            f'<g class="w1"><path d="{wave(198, 8, 300, 0)}" fill="{c1}" opacity="{o1}"/></g>'
+            f'<g class="w2"><path d="{wave(224, 7, 240, 1.4)}" fill="{c2}" opacity="{o2}"/></g>'
+            f'<g class="w3"><path d="{wave(254, 5, 200, 2.2)}" fill="{c3}" opacity="{o3}"/></g></g>')
+    svg.add(f'<g transform="translate(1010,208)"><g class="hop"><g transform="scale(.9)">{frog(p)}</g></g></g>')
+    return svg
+
+
+def intro(p):
+    svg = Svg(1200, 112, "intro")
+    svg.add(svg.text(600, 46, "Machine learning and data systems for pathology.", "body", 30, p["ink2"], anchor="middle"))
+    svg.add(svg.text(600, 90, "SINGAPORE · NUS · KANAV@NUS.EDU.SG", "bodyb", 15, p["muted"], anchor="middle"))
+    return svg
+
+
+CAL_QUERY = ("query($login:String!){user(login:$login){contributionsCollection{contributionCalendar{"
+             "totalContributions weeks{contributionDays{date contributionCount contributionLevel weekday}}}}}}")
+
+
+def fetch_calendar(login="Kakarrxt"):
     token = os.environ.get("GITHUB_TOKEN")
     if token:
         req = urllib.request.Request(
-            "https://api.github.com/graphql", data=json.dumps({"query": QUERY}).encode(),
+            "https://api.github.com/graphql",
+            data=json.dumps({"query": CAL_QUERY, "variables": {"login": login}}).encode(),
             headers={"Authorization": f"bearer {token}", "Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=30) as response:
-            data = json.load(response)
+        data = json.load(urllib.request.urlopen(req, timeout=30))
     else:
-        data = json.loads(subprocess.check_output(
-            ["gh", "api", "graphql", "-f", f"query={QUERY}"], timeout=30))
-    if data.get("errors"):
-        raise ValueError("GitHub returned an incomplete calendar")
+        out = subprocess.run(["gh", "api", "graphql", "-f", f"query={CAL_QUERY}", "-f", f"login={login}"],
+                             check=True, capture_output=True, text=True).stdout
+        data = json.loads(out)
     return data["data"]["user"]["contributionsCollection"]["contributionCalendar"]
 
 
-def weekly_totals(calendar):
-    weeks = calendar["weeks"][-52:]
-    if len(weeks) != 52:
-        raise ValueError("Expected 52 weeks")
-    totals = []
-    previous = None
-    for i, week in enumerate(weeks):
-        days = week["contributionDays"]
-        if not 1 <= len(days) <= 7 or (i < 51 and len(days) != 7):
-            raise ValueError("Missing days in calendar")
-        total = 0
-        for day in days:
-            date = dt.date.fromisoformat(day["date"])
-            if previous and (date - previous).days != 1:
-                raise ValueError("Nonconsecutive dates in calendar")
-            count = day["contributionCount"]
-            if not isinstance(count, int) or count < 0:
-                raise ValueError("Invalid contribution count")
-            total += count
-            previous = date
-        totals.append(total)
-    return totals
+LEVELS = {"NONE": "#E9E4D2", "FIRST_QUARTILE": "#CFE0B5", "SECOND_QUARTILE": "#B2CE86",
+          "THIRD_QUARTILE": "#8FB063", "FOURTH_QUARTILE": "#5E8F45"}
 
 
-def build(calendar, date):
-    totals = weekly_totals(calendar)
-    files = {}
-    for theme, colors in (("light", LIGHT), ("dark", DARK)):
-        files["profile" if theme == "light" else "profile-dark"] = postcard(colors, date)
-        files[f"pond-{theme}"] = pond(colors, totals)
-        files[f"plane-{theme}"] = plane(colors)
+def calendar(p, cal):
+    W, cell, gap = 1200, 18, 4.2
+    weeks = cal["weeks"]
+    x0 = (W - (len(weeks) * (cell + gap) - gap)) / 2
+    y0 = 92
+    svg = Svg(W, y0 + 7 * (cell + gap) + 24, "contribution calendar")
+    svg.add(svg.text(x0, 34, f'{cal["totalContributions"]:,} contributions in the last year', "body", 22, p["ink2"]))
+    lx = W - x0 - 50
+    for i, col in enumerate(reversed(list(LEVELS.values()))):
+        svg.add(f'<rect x="{lx - 14 - i * 20:.1f}" y="20" width="14" height="14" rx="3.5" fill="{col}"/>')
+    svg.add(svg.text(lx - 14 - 4 * 20 - 10, 32, "less", "body", 15, p["muted"], anchor="end"))
+    svg.add(svg.text(lx + 8, 32, "more", "body", 15, p["muted"]))
+    days = [d for w in weeks for d in w["contributionDays"]]
+    best = max(days, key=lambda d: d["contributionCount"])
+    today = days[-1]["date"]
+    svg.css.append(".today{transform-box:fill-box;transform-origin:50% 50%;animation:today 2.4s ease-in-out infinite}"
+                   "@keyframes today{0%,100%{transform:scale(1)}50%{transform:scale(1.35)}}")
+    last_month = None
+    for wi, w in enumerate(weeks):
+        x = x0 + wi * (cell + gap)
+        first = w["contributionDays"][0]["date"]
+        month = datetime.date.fromisoformat(first).strftime("%b")
+        if month != last_month and wi < len(weeks) - 2:
+            if last_month is not None or datetime.date.fromisoformat(first).day <= 7:
+                svg.add(svg.text(x, y0 - 12, month.upper(), "bodyb", 13, p["muted"], track=0.08))
+            last_month = month
+        for d in w["contributionDays"]:
+            y = y0 + d["weekday"] * (cell + gap)
+            cls = ' class="today"' if d["date"] == today else ""
+            svg.add(f'<rect{cls} x="{x:.1f}" y="{y:.1f}" width="{cell}" height="{cell}" rx="4.5" '
+                    f'fill="{LEVELS[d["contributionLevel"]]}"><title>{d["date"]}: {d["contributionCount"]}</title></rect>')
+            if d is best:
+                svg.add(f'<g transform="translate({x + cell / 2:.1f},{y + cell / 2:.1f})">'
+                        f'<path d="{sparkle(7)}" fill="{p["butter"]}" stroke="{p["butter_d"]}" stroke-width=".8"/></g>')
+    return svg
+
+
+def compose(p, rows, title):
+    """rows: (svg, x, y, width); ids get a per-piece prefix so pieces cannot clash."""
+    W = 1200
+    H = max(y + svg.h * w / svg.w for svg, x, y, w in rows) + 0
+    sheet = Svg(W, round(H), title)
+    sheet.defs.append(f'<clipPath id="sheet"><rect width="{W}" height="{round(H)}" rx="30"/></clipPath>')
+    parts = [f'<g clip-path="url(#sheet)"><rect width="{W}" height="{round(H)}" fill="{p["bg"]}"/>']
+    css_seen = set()
+    for i, (svg, x, y, w) in enumerate(rows):
+        pre = f"p{i}-"
+        inner = "<defs>" + "".join(svg.defs) + "</defs>" + "".join(svg.body)
+        for ident in set(re.findall(r'id="([^"]+)"', inner)):
+            inner = (inner.replace(f'id="{ident}"', f'id="{pre}{ident}"')
+                     .replace(f"url(#{ident})", f"url(#{pre}{ident})")
+                     .replace(f'href="#{ident}"', f'href="#{pre}{ident}"'))
+        h = svg.h * w / svg.w
+        parts.append(f'<svg x="{x}" y="{y:.1f}" width="{w}" height="{h:.1f}" viewBox="0 0 {svg.w} {svg.h}">{inner}</svg>')
+        for k, v in svg.used.items():
+            sheet.used.setdefault(k, set()).update(v)
+        for c in svg.css:
+            if c not in css_seen:
+                css_seen.add(c)
+                sheet.css.append(c)
+    parts.append(grain(sheet, p) + "</g>")
+    parts.append(f'<rect x=".5" y=".5" width="{W-1}" height="{round(H)-1}" rx="29.5" fill="none" '
+                 f'stroke="{p["ink"]}" stroke-opacity=".12" stroke-width="1"/>')
+    sheet.add(*parts)
+    return sheet
+
+
+def main():
+    p = LIGHT
+    M, IW = 44, 1112
+    rows, y = [], 0
+
+    def put(svg, x=M, w=IW, gap=0):
+        nonlocal y
+        rows.append((svg, x, y, w))
+        y += svg.h * w / svg.w + gap
+
+    put(header(p), 0, 1200)
+    put(intro(p), gap=18)
+    put(heading(p, "01", "now", "WHAT I AM BUILDING"), gap=10)
+    cw, cg = (IW - 2 * 30) / 3, 30
+    cards = [card_cells(p), card_species(p), card_lake(p)]
+    for i, c in enumerate(cards):
+        rows.append((c, M + i * (cw + cg), y, cw))
+    y += CARD_H * cw / CARD_W + 44
+    put(heading(p, "02", "featured", "OPEN SOURCE"), gap=10)
+    put(paperbrief(p), gap=44)
+    put(heading(p, "03", "stack", "TOOLS I USE"), gap=4)
+    put(stack(p), gap=30)
+    put(heading(p, "04", "activity", "DRAWN DAILY"), gap=6)
+    put(calendar(p, fetch_calendar()), gap=10)
+    put(footer(p), 0, 1200)
+    sheet = compose(p, rows, "Kanav Gupta: machine learning and data systems for pathology")
     OUT.mkdir(exist_ok=True)
-    for name, content in files.items():
-        (OUT / f"{name}.svg").write_text(content, encoding="utf-8")
+    data = sheet.render()
+    (OUT / "profile.svg").write_text(data, encoding="utf-8")
+    print(f"profile.svg {len(data)/1024:.1f} KB, {sheet.w}x{sheet.h}")
 
 
 if __name__ == "__main__":
-    build(fetch_calendar(), dt.datetime.now(SGT).date())
+    main()
