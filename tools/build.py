@@ -1,4 +1,4 @@
-"""Build the profile SVGs (light + dark) from one palette; fonts are subset and embedded per file."""
+"""Build the profile sheet as one animated SVG; fonts are subset and embedded."""
 
 import base64
 import datetime
@@ -52,6 +52,10 @@ DARK = dict(
     lilac="#DA8065", lilac_d="#E89C83", lilac_t="#3A2922",
     koi="#F6F0DC", red="#C4654B", moon="#FFFADE", stem="#6A987C", hill="#2B5443", grain=.105, dark=True,
 )
+
+LAMP, NIGHT = "#F6CF7C", "#0B1511"
+SGT = datetime.timezone(datetime.timedelta(hours=8))
+NOW = datetime.datetime.now(SGT)
 
 _fonts = {}
 
@@ -167,6 +171,39 @@ def ascii_fill(svg, chars, x, y, cols, rows, size, seed):
     rng = random.Random(seed)
     return "".join(svg.text(x, y + i * size * .92, "".join(rng.choice(chars) for _ in range(cols)), "bodyb", size, "currentColor",
                             track=.02, extra=f'textLength="{cols * size * .66:.0f}" xml:space="preserve"') for i in range(rows))
+
+
+def glyph_grid(svg, cells, cw, size, key="bodyb"):
+    """Place single glyphs on a fixed grid. cells: (row y, [(column, glyph)]) per text element."""
+    return "".join(f'<text y="{y:.1f}" x="{" ".join(f"{c * cw:.1f}" for c, _ in row)}" font-family="k-{key}" font-size="{size}">{svg.t("".join(g for _, g in row), key)}</text>'
+                   for y, row in cells if row)
+
+
+def moon(svg, p, rad):
+    """Tonight's moon as type: glyph density is the sunlight on a sphere at the real synodic age."""
+    synodic = 29.530588853
+    age = (NOW - datetime.datetime(2000, 1, 6, 18, 14, tzinfo=datetime.timezone.utc)).total_seconds() / 86400 % synodic
+    phi = 2 * math.pi * age / synodic
+    maria = ((-.34, -.42, .26, .55), (.2, -.36, .2, .5), (.42, -.12, .2, .5), (-.5, .02, .3, .5), (-.18, .3, .2, .4), (.72, -.3, .12, .5), (.1, .72, .09, -.5))
+    ramp, cw, ch, bands = ".:-=+*x#%@", 5, 6.4, {}
+    n, m = int(rad // cw), int(rad // ch)
+    for j in range(-m, m + 1):
+        for i in range(-n, n + 1):
+            x, y = i * cw / rad, j * ch / rad
+            if x * x + y * y > 1:
+                continue
+            z = math.sqrt(1 - x * x - y * y)
+            sun = x * math.sin(phi) - z * math.cos(phi)
+            shade = sum(k * math.exp(-((x - a) ** 2 + (y - b) ** 2) / (c * c)) for a, b, c, k in maria)
+            light = max(0, sun) ** .22 * (1 - .8 * max(-.2, min(.6, shade)))
+            band = 0 if sun <= .02 else 1 if light < .56 else 2
+            glyph = "." if band == 0 else ramp[min(9, max(1, int(light * 10)))]
+            bands.setdefault((band, j), []).append((i, glyph))
+    svg.css.append(".row{animation:row .1s steps(1,end) backwards}@keyframes row{from{opacity:0}to{opacity:1}}")
+    rows = "".join(f'<g class="row" style="animation-delay:{(j+m)*.11:.2f}s" fill="{(p["sky"], p["butter"], p["moon"])[b]}" fill-opacity="{(.4, .85, 1)[b]}">{glyph_grid(svg, [(j * ch + 2.4, row)], cw, 7.6)}</g>'
+                   for (b, j), row in sorted(bands.items()))
+    return round((1 - math.cos(phi)) * 50), (f'<circle r="{rad*1.55:.0f}" fill="{p["moon"]}" opacity=".035"/><circle r="{rad*1.22:.0f}" fill="{p["moon"]}" opacity=".045"/>'
+                                            f'<circle r="{rad+3}" fill="{NIGHT}" opacity=".55"/><g transform="translate(-2.5 0)">{rows}</g>')
 
 
 def water(svg, p, y, h, seed, name):
@@ -303,11 +340,15 @@ def header(p):
 
     horizon = 292
     svg.defs.append(f'<clipPath id="card"><rect width="{W}" height="{H}"/></clipPath><clipPath id="sky"><rect width="{W}" height="{horizon}"/></clipPath>')
-    svg.add(f'<circle cx="672" cy="{horizon-2}" r="60" fill="{p["moon"]}" opacity=".07" clip-path="url(#sky)"/><circle cx="672" cy="{horizon-2}" r="31" fill="{p["moon"]}" clip-path="url(#sky)"/>'
-            + ridge(p, horizon, 0, 560, 21, p["sky"], .3, 1) + ridge(p, horizon, 0, 330, 19, p["hill"], 1, 2)
+    mx, rng = 846, random.Random(4)
+    lit, disc = moon(svg, p, 56)
+    svg.add(f'<g transform="translate({mx},104)">{disc}</g>'
+            + svg.text(mx, 184, f"MOON {lit}% LIT", "bodyb", 11, p["muted"], anchor="middle"))
+    glints = [(horizon + 9 + k * 7, [(c, rng.choice("=~-")) for c in range(-w, w + 1) if rng.random() < .8]) for k, w in enumerate((8, 6, 7, 4, 3))]
+    svg.add(ridge(p, horizon, 0, 560, 21, p["sky"], .3, 1) + ridge(p, horizon, 0, 330, 19, p["hill"], 1, 2)
             + ridge(p, horizon, 780, 1200, 30, p["sky"], .3, 3) + ridge(p, horizon, 1010, 1200, 24, p["hill"], 1, 4)
             + water(svg, p, horizon, H - horizon, 12, "headwater")
-            + "".join(f'<path d="M{672-w} {horizon+6+k*7}h{2*w}" stroke="{p["moon"]}" stroke-width="2" stroke-linecap="round" opacity="{.6-k*.09:.2f}"/>' for k, w in enumerate((27, 19, 23, 12, 7))))
+            + f'<g transform="translate({mx},0)" fill="{p["moon"]}" fill-opacity=".75">{glyph_grid(svg, glints, 5.5, 8)}</g>')
 
     svg.css.append(
         ".swim{animation:swim 30s linear infinite}"
@@ -351,8 +392,8 @@ def header(p):
         + "".join(f'<path d="M-160,{y} q20,-9 40,0 t40,0 t40,0 t40,0" />' for y in (-18, -6, 6, 18))
         + "</g>"
         f'<text font-family="k-bodyb" font-size="10.5" fill="{mark}" textLength="250" lengthAdjust="spacing">'
-        f'<textPath href="#pmring">{svg.t("SINGAPORE · 2026 · SINGAPORE · 2026 ·", "bodyb")}</textPath></text>'
-        + svg.text(0, 5, "DEC", "bodyb", 12, mark, anchor="middle", extra="")
+        f'<textPath href="#pmring">{svg.t(f"SINGAPORE · {NOW:%Y} · SINGAPORE · {NOW:%Y} ·", "bodyb")}</textPath></text>'
+        + svg.text(0, 5, f"{NOW:%d} {NOW:%b}".upper(), "bodyb", 13, mark, anchor="middle", track=.05)
     )
     tape = (f'<g transform="translate(150,6) rotate(36)"><path d="M-48,-13 L48,-13 l-5,6.5 l5,6.5 l-5,6.5 l5,6.5 '
             f'L-48,13 l5,-6.5 l-5,-6.5 l5,-6.5 Z" fill="{p["lilac"]}" opacity=".55"/></g>')
@@ -365,7 +406,7 @@ def header(p):
 
     svg.css.append(".tw{transform-box:fill-box;transform-origin:50% 50%;animation:tw 4s ease-in-out infinite}"
                    "@keyframes tw{0%,100%{transform:scale(.5) rotate(0);opacity:.3}50%{transform:scale(1) rotate(45deg);opacity:1}}")
-    for i, (x, y, r) in enumerate(((640, 74, 11), (830, 124, 8), (900, 300, 6), (1160, 54, 9), (720, 220, 5))):
+    for i, (x, y, r) in enumerate(((640, 74, 11), (1160, 54, 9), (740, 226, 6))):
         svg.add(f'<g transform="translate({x},{y})"><path class="tw" style="animation-delay:{i*0.8:.1f}s" '
                 f'd="{sparkle(r)}" fill="{p["butter"]}"/></g>')
 
@@ -390,6 +431,9 @@ def heading(p, idx, word, note):
     nw = text_width(note, "bodyb", 16)
     svg.add(f'<line x1="{tag_w + 24:.1f}" y1="43" x2="{W - nw - 26:.1f}" y2="43" stroke="{MID}" '
             f'stroke-opacity=".55" stroke-width="1"/>')
+    x0, x1 = tag_w + 24, W - nw - 26
+    ticks = "".join(f"M{x0 + k * 12:.1f} 43v{-9 if k % 10 == 0 else -6 if k % 5 == 0 else -3.5}" for k in range(int((x1 - x0) // 12) + 1))
+    svg.add(f'<path d="{ticks}" stroke="{MID}" stroke-opacity=".5" stroke-width="1"/>')
     svg.add(svg.text(W - 4, 49, note, "bodyb", 16, MID, anchor="end"))
     return svg
 
@@ -445,6 +489,12 @@ def card_cells(p):
                 f'<circle r="1.9" cx="{rx*.45:.1f}" cy="{ry*.2:.1f}" fill="{p["bg"]}"/>'
                 f'<ellipse class="seg" rx="{rx+5:.1f}" ry="{ry+5:.1f}" fill="none" stroke="{cls[i % 4]}" '
                 f'stroke-width="2" stroke-dasharray="7 5"/></g>')
+    svg.css.append(".scan{animation:scan 16s steps(1,end) infinite}@keyframes scan{" + "".join(
+        f"{i*12.5}%{{transform:translate({(i % 4) * 76}px,{(i // 4) * 60}px)}}" for i in range(8)) + "}")
+    svg.add(f'<g class="scan"><rect x="48" y="64" width="76" height="60" fill="{LAMP}" opacity=".08"/>'
+            f'<path d="M48 78V64H62M110 64H124V78M124 110V124H110M62 124H48V110" fill="none" stroke="{LAMP}" stroke-width="2"/></g>'
+            f'<path d="M291 212H366M291 207V217M366 207V217" stroke="{p["ink2"]}" stroke-width="1.8"/>'
+            + svg.text(328, 203, "20 µm", "bodym", 14, p["ink2"], anchor="middle"))
     return svg
 
 
@@ -453,13 +503,23 @@ def card_species(p):
     svg = Svg(CARD_W, CARD_H, "Across species: " + desc)
     card_frame(svg, p, "sky", "NO. 02", "EMBEDDINGS", "Across species", desc)
     rnd = random.Random(5)
+    groups = []
     for (cx, cy, col, n) in ((150, 110, p["sky_d"], 34), (238, 116, p["butter_d"], 30)):
         svg.add(f'<ellipse cx="{cx}" cy="{cy}" rx="66" ry="42" fill="none" stroke="{col}" '
                 f'stroke-width="1.8" stroke-dasharray="3 6" stroke-linecap="round"/>')
+        pts = []
         for _ in range(n):
             a, r = rnd.uniform(0, 2 * math.pi), abs(rnd.gauss(0, .45))
-            x, y = cx + 58 * r * math.cos(a), cy + 36 * r * math.sin(a)
-            svg.add(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{rnd.uniform(2.6, 4.4):.1f}" fill="{col}" stroke="{p["bg"]}" stroke-width=".9"/>')
+            pts.append((cx + 58 * r * math.cos(a), cy + 36 * r * math.sin(a), rnd.uniform(2.6, 4.4), col))
+        groups.append(pts)
+    query = min(groups[0], key=lambda q: abs(q[0] - 178) + abs(q[1] - 100))
+    near = sorted(groups[1], key=lambda q: math.dist(q[:2], query[:2]))[:5]
+    svg.css.append(".link{stroke-dasharray:4 4;animation:link 2.4s linear infinite}@keyframes link{to{stroke-dashoffset:-16}}")
+    svg.add("".join(f'<path class="link" d="M{query[0]:.1f} {query[1]:.1f}L{x:.1f} {y:.1f}" stroke="{p["ink"]}" stroke-width="1.3" opacity=".8"/>' for x, y, _, _ in near))
+    for x, y, rad, col in groups[0] + groups[1]:
+        svg.add(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{rad:.1f}" fill="{col}" stroke="{p["bg"]}" stroke-width=".9"/>')
+    svg.add(f'<circle cx="{query[0]:.1f}" cy="{query[1]:.1f}" r="4.5" fill="{p["moon"]}" stroke="{p["bg"]}"/><circle cx="{query[0]:.1f}" cy="{query[1]:.1f}" r="9" fill="none" stroke="{p["moon"]}" stroke-width="1.3"/>'
+            + svg.text(334, 86, "k = 5", "bodym", 14, p["ink2"], anchor="middle"))
     svg.add(svg.text(92, 177, "human", "bodym", 16, p["sky_d"]))
     svg.add(svg.text(300, 177, "other", "bodym", 16, p["butter_d"], anchor="end"))
     return svg
@@ -486,6 +546,28 @@ def card_lake(p):
 
 # ---------------------------------------------------------------- PaperBrief
 
+RUN = (1047, 120, 6)  # new papers, passed the filter, worth reading: the 3 Dec 2026 run in the PaperBrief README
+
+
+def pages(svg, p):
+    """A stack of papers whose text is typed; the line worth reading is marked."""
+    ink, rng = LIGHT["ink"], random.Random(9)
+    svg.defs.append('<clipPath id="leaf"><rect width="136" height="170" rx="3"/></clipPath>')
+    out = ""
+    for k, (dx, dy, a) in enumerate(((0, 8, -10), (17, 2, -2), (36, -3, 6))):
+        shade = "".join(glyph_grid(svg, [(5 + y * 6, [(c, rng.choice(".:")) for c in range(28) if rng.random() < .75]) for y in range(29)], 5, 7)) if k < 2 else ""
+        out += (f'<g transform="translate({82+dx},{55+dy}) rotate({a} 68 85)"><rect width="136" height="170" rx="3" fill="{("#CFC8B0", "#DFD8C2", "#F6F0DC")[k]}" stroke="{NIGHT}" stroke-width="1.6"/>'
+                f'<g clip-path="url(#leaf)" fill="{ink}" fill-opacity=".45">{shade}</g>')
+        if k == 2:
+            line = lambda n, chars: [(c, rng.choice(chars)) for c in range(n) if c % 7 != 5 or c == n - 1]
+            body = [(56 + y * 12, line(n, "#8X=+x*")) for y, n in enumerate((20, 18, 20, 13, 20, 19, 20, 17, 9)) if y != 4]
+            out += (f'<g transform="translate(14 0)"><rect x="-4" y="94" width="116" height="13" fill="{p["butter"]}" opacity=".75"/>'
+                    f'<g fill="#A84A33">{glyph_grid(svg, [(24, line(14, "#8X&"))], 7.4, 10.5)}</g><path d="M0 34H108" stroke="{ink}" stroke-width="1.2"/>'
+                    f'<g fill="{ink}" fill-opacity=".72">{glyph_grid(svg, body, 5.4, 8)}</g><g fill="{ink}">{glyph_grid(svg, [(104, line(20, "#8X"))], 5.4, 8)}</g></g>')
+        out += "</g>"
+    return out
+
+
 def paperbrief(p):
     W, H = 1200, 290
     svg = Svg(W, H, "PaperBrief - daily AI briefs of new research papers")
@@ -494,17 +576,28 @@ def paperbrief(p):
             f'<rect width="{W}" height="{H}" fill="{p["paper"]}" mask="url(#pbmask)"/>'
             f'<rect x="20" y="20" width="{W-40}" height="{H-40}" fill="none" stroke="{p["butter_d"]}" stroke-opacity="{.7 if p["dark"] else .6}" stroke-width="1"/>'
             f'<rect x="34" y="34" width="300" height="{H-68}" fill="{p["butter_t"]}"/>')
-    for i, (dx, dy, a) in enumerate(((0, 8, -9), (14, 2, -2), (28, -4, 6))):
-        lines = "".join(f'<rect x="18" y="{36+k*16}" width="{[88,70,92,58,80][k]}" height="3" rx="1.5" '
-                        f'fill="#163E31" opacity=".34"/>' for k in range(5)) if i == 2 else ""
-        head = f'<rect x="18" y="18" width="66" height="6" rx="3" fill="#B08A35"/>' if i == 2 else ""
-        svg.add(f'<g transform="translate({102+dx},{56+dy}) rotate({a} 64 80)">'
-                f'<rect width="124" height="156" rx="4" fill="#F3EDDB" stroke="#0B1511" stroke-width="1.4"/>'
-                f'{head}{lines}</g>')
+    svg.add(pages(svg, p))
     svg.css.append(".fly{animation:fly 7s ease-in-out infinite}"
                    "@keyframes fly{0%,100%{transform:translate(0,0) rotate(0)}50%{transform:translate(10px,-8px) rotate(4deg)}}")
-    svg.add(f'<g transform="translate(262,46)"><g class="fly" stroke-linejoin="round"><path d="M2 23L61 4L41 52L27 36L17 47L18 30Z" stroke="#0B1511" stroke-width="2" fill="{p["clover"]}"/>'
+    svg.add(f'<g transform="translate(266,40)"><g class="fly" stroke-linejoin="round"><path d="M2 23L61 4L41 52L27 36L17 47L18 30Z" stroke="#0B1511" stroke-width="2" fill="{p["clover"]}"/>'
             f'<path d="M18 30L61 4L25 34L17 47Z" fill="#477460"/><path d="M26 34L58 8L41 50Z" fill="{p["butter"]}"/></g></g>')
+    ink = LIGHT["ink"]
+    svg.defs.append('<clipPath id="slot"><rect x="-90" y="13" width="180" height="230"/></clipPath>')
+    svg.css.append(".feed{animation:feed 18s infinite}@keyframes feed{0%{transform:translateY(-190px);opacity:1;animation-timing-function:steps(9,end)}16%{transform:translateY(0);opacity:1}"
+                   "93%{transform:translateY(0);opacity:1}98%{transform:translateY(16px);opacity:0}100%{transform:translateY(16px);opacity:0}}")
+    rng = random.Random(7)
+    bars, bx = "", -46
+    while bx < 44:
+        bw = rng.choice((1.5, 2.5, 4))
+        bars += f'<rect x="{bx}" y="156" width="{bw}" height="20" fill="{ink}"/>'
+        bx += bw + rng.choice((2, 3))
+    zig = "M-60 0V190" + "".join(f"l5 {-6 if i % 2 == 0 else 6}" for i in range(24)) + "V0Z"
+    rows = (("new", f"{RUN[0]:,}", ink), ("pass filter", f"{RUN[1]}", "#4C7A3A"), ("worth it", f"{RUN[2]}", "#A84A33"))
+    svg.add('<g transform="translate(1082,40)"><g clip-path="url(#slot)"><g class="feed">'
+            f'<path d="{zig}" fill="#F6F0DC"/>' + svg.text(0, 42, "3 DEC 2026", "bodyb", 13, ink, anchor="middle", track=.08)
+            + f'<path d="M-48 54H48M-48 140H48" stroke="{ink}" stroke-width="1.2" stroke-dasharray="3 3"/>'
+            + "".join(svg.text(-48, 77 + i * 24, a, "bodym", 14, ink) + svg.text(48, 77 + i * 24, b, "bodyb", 14, c, anchor="end", track=0) for i, (a, b, c) in enumerate(rows))
+            + bars + f'</g></g><rect x="-72" y="-6" width="144" height="24" rx="4" fill="#3F7263" stroke="{NIGHT}" stroke-width="1.6"/><path d="M-62 12H62" stroke="{NIGHT}" stroke-width="3" stroke-linecap="round"/></g>')
     x0 = 382
     svg.add(svg.text(x0, 82, "OPEN SOURCE · ON PYPI", "bodyb", 15, p["butter_d"]))
     svg.add(svg.text(x0 - 3, 148, "PaperBrief", "disp", 70, p["ink"]))
@@ -585,15 +678,33 @@ def frog(p):
             f'<path d="M-12-30v3M12-30v3M-8-17q8 6 16 0M-14-3l2-7M14-3l-2-7" stroke="{ink}" stroke-width="2.6" stroke-linecap="round" fill="none"/></g>')
 
 
+def dipper(svg, p):
+    """The Big Dipper from its real coordinates: seven stars, and faint Alcor as the eighth, which rises."""
+    stars = {"Dubhe": (11.062, 61.75), "Merak": (11.031, 56.38), "Phecda": (11.897, 53.69), "Megrez": (12.257, 57.03),
+             "Alioth": (12.900, 55.96), "Mizar": (13.399, 54.93), "Alkaid": (13.792, 49.31)}
+    at = [((12.4 - ra) * 15 * .56 * 8, (55.5 - dec) * 8) for ra, dec in stars.values()]
+    line = "M" + "L".join(f"{at[i][0]:.1f} {at[i][1]:.1f}" for i in (6, 5, 4, 3, 0, 1, 2, 3))
+    svg.css.append(".st{transform-box:fill-box;transform-origin:50% 50%;animation:st 12s ease-in-out infinite}@keyframes st{0%,14%,100%{transform:scale(1)}5%{transform:scale(1.9)}}"
+                   ".eighth{animation:eighth 12s ease-in-out infinite}@keyframes eighth{0%,52%{transform:translateY(14px);opacity:0}66%,94%{transform:translateY(0);opacity:1}100%{transform:translateY(0);opacity:0}}")
+    return (f'<path d="{line}" fill="none" stroke="{p["sky"]}" stroke-width="1.1" stroke-dasharray="2 5" stroke-linecap="round" opacity=".8"/>'
+            + "".join(f'<g transform="translate({x:.1f},{y:.1f})"><circle class="st" style="animation-delay:{(6-i)*.8:.1f}s" r="3" fill="{p["moon"]}"/></g>' for i, (x, y) in enumerate(at))
+            + f'<g transform="translate({at[5][0]+5:.1f},{at[5][1]-15:.1f})"><g class="eighth"><path d="{sparkle(9)}" fill="{LAMP}"/></g></g>'
+            + f'<path d="M{at[0][0]+7:.1f} {at[0][1]:.1f}h16" stroke="{p["muted"]}" stroke-width="1"/>' + svg.text(at[0][0] + 28, at[0][1] + 4, "11h 04m  +61.8°", "bodym", 12, p["muted"], extra='xml:space="preserve"'))
+
+
 def footer(p, cal):
-    W, H, shore = 1200, 290, 236
+    W, H, shore = 1200, 336, 236
     svg = Svg(W, H, "七転び八起き - fall seven times, rise eight")
-    svg.add(f'<circle cx="171" cy="138" r="64" fill="{p["moon"]}" opacity=".06"/><circle cx="171" cy="138" r="33" fill="{p["moon"]}"/>'
-            f'<g transform="translate(0 {shore-180})"><path fill="#24403A" d="M0 85Q94 75 186 120T423 180H0ZM1200 71Q1071 85 985 135T744 180H1200Z"/>'
-            f'<path fill="{p["hill"]}" d="M0 105Q102 112 184 145T366 180H0ZM1200 108Q1110 115 1000 160L908 180H1200Z"/></g>')
+    far, near = "M0 85Q94 75 186 120T423 180", "M0 105Q102 112 184 145T366 180"
+    far2, near2 = "M1200 71Q1071 85 985 135T744 180", "M1200 108Q1110 115 1000 160L908 180"
+    lines = "".join(f'<path transform="translate(0 {k*13})" d="{near}{near2}"/>' for k in range(1, 6))
+    svg.defs.append('<clipPath id="land"><path d="M0 105Q102 112 184 145T366 180H0ZM1200 108Q1110 115 1000 160L908 180H1200Z"/></clipPath>')
+    svg.add(f'<g transform="translate(190,72) rotate(-4)">{dipper(svg, p)}</g>'
+            f'<g transform="translate(0 {shore-180})"><path fill="#24403A" d="{far}H0Z{far2}H1200Z"/><path fill="{p["hill"]}" d="{near}H0Z{near2}H1200Z"/>'
+            f'<g fill="none" stroke="{p["clover"]}" stroke-width="1" stroke-opacity=".38"><path d="{near}{near2}"/><g clip-path="url(#land)">{lines}</g></g></g>')
     svg.add(svg.text(W / 2, 92, "七転び八起き", "jp", 46, p["ink"], anchor="middle", track=0.14))
     svg.add(svg.text(W / 2, 138, "fall seven times, rise eight", "body", 24, p["ink2"], anchor="middle"))
-    for i, (x, y, r) in enumerate(((78, 100, 7), (234, 113, 5), (271, 125, 9), (878, 137, 6), (1012, 109, 10), (1063, 98, 4))):
+    for i, (x, y, r) in enumerate(((878, 137, 6), (1012, 109, 9))):
         svg.add(f'<g transform="translate({x},{y})"><path class="tw" style="animation-delay:{i*.7:.1f}s" d="{sparkle(r)}" fill="{p["butter"]}"/></g>')
     totals = [sum(d["contributionCount"] for d in w["contributionDays"]) for w in cal["weeks"][-52:]]
     peak = max(totals) or 1
@@ -608,7 +719,8 @@ def footer(p, cal):
         reeds += "".join(f'<path d="M{x} {-k*9+2}l{5 if (i+k) % 2 else -5} -7" stroke="{p["clover"]}"/>' for k in range(1, n))
         reeds += f'<path d="M{x} {-n*9-1}v-6" stroke="{p["butter"]}" stroke-width="2.6"/>'
     svg.add(f'<g transform="translate(0 {shore})"><g class="reed" fill="none" stroke-width="1.5" stroke-linecap="round">{reeds}</g></g>')
-    svg.add(water(svg, p, shore, H - shore, 42, "footwater"))
+    svg.add(water(svg, p, shore, 58, 42, "footwater"))
+    svg.add(svg.text(W / 2, H - 13, f"1 REED = 1 WEEK   ·   REDRAWN {NOW:%d.%m.%y} BY BUILD.PY", "bodyb", 12, p["muted"], anchor="middle", track=.12, extra='xml:space="preserve"'))
     svg.add(f'<g transform="translate(291 {shore+25})">{frog(p)}</g>')
     return svg
 
@@ -640,7 +752,7 @@ def fetch_calendar(login="Kakarrxt"):
 
 
 LEVELS = {"NONE": "#22342B", "FIRST_QUARTILE": "#3B5C43", "SECOND_QUARTILE": "#5F8553",
-          "THIRD_QUARTILE": "#8DB06C", "FOURTH_QUARTILE": "#C6E09B"}
+          "THIRD_QUARTILE": "#A9C678", "FOURTH_QUARTILE": "#F6CF7C"}
 
 
 def calendar(p, cal):
@@ -658,6 +770,10 @@ def calendar(p, cal):
     days = [d for w in weeks for d in w["contributionDays"]]
     best = max(days, key=lambda d: d["contributionCount"])
     today = days[-1]["date"]
+    when = datetime.date.fromisoformat(best["date"])
+    cx = x0 + text_width(f'{cal["totalContributions"]:,} contributions in the last year', "body", 22) + 34
+    svg.add(f'<path transform="translate({cx:.1f},27)" d="{sparkle(9)}" fill="#C4654B"/>'
+            + svg.text(cx + 18, 34, f'best day {when.day} {when:%b}, {best["contributionCount"]}', "body", 18, p["muted"]))
     svg.css.append(".today{transform-box:fill-box;transform-origin:50% 50%;animation:today 2.4s ease-in-out infinite}"
                    "@keyframes today{0%,100%{transform:scale(1)}50%{transform:scale(1.35)}}")
     last_month = None
